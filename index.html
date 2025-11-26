@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ラングトンの蟻（修正版）</title>
+  <style>
+    body{font-family:Segoe UI, sans-serif;text-align:center;background:#f7f7f7}
+    #controls{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:10px}
+    button,input,select{padding:6px 10px;border-radius:6px;border:1px solid #ccc}
+    canvas{background:white;border:1px solid #ccc;margin-top:10px;cursor:pointer}
+    #counters{margin-top:6px}
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <button id="btnPlay">再生</button>
+    <button id="btnStep">1歩進める</button>
+    <button id="btnUndo">一歩戻る</button>
+    <button id="btnApply">適用</button>
+    <button id="btnReset">リセット</button>
+    <button id="btnCenter">先頭の蟻を中央へ</button>
+    <button id="btnAddAnt">蟻を追加</button>
+    <button id="btnClear">全消去</button>
+    <button id="btnFillBlack">すべて黒にする</button>
+
+    <label>速度:
+      <!-- max=100 -> 最大で毎秒100ステップ -->
+      <input id="speedRange" type="range" min="1" max="100" value="30" style="width:140px">
+    </label>
+
+    <label>セルサイズ:
+      <input id="cellSizeRange" type="range" min="5" max="40" value="10" style="width:120px">
+    </label>
+
+    <label>盤面サイズ:
+      <input id="sizeRange" type="range" min="20" max="200" value="60" style="width:120px">
+    </label>
+
+    <label>囲いサイズ:
+      <input id="diamondSize" type="number" value="0" style="width:60px;margin-left:6px">
+      <button id="btnMakeDiamond">囲い作成</button>
+    </label>
+  </div>
+
+  <div id="counters">
+    <div id="stepCounter">歩数: 0</div>
+    <div id="colorCounter">黒: 0 | 白: 0</div>
+  </div>
+
+  <canvas id="gridCanvas"></canvas>
+
+<script>
+(function(){
+  // DOM
+  const canvas = document.getElementById('gridCanvas');
+  const ctx = canvas.getContext('2d');
+
+  const btnPlay = document.getElementById('btnPlay');
+  const btnStep = document.getElementById('btnStep');
+  const btnUndo = document.getElementById('btnUndo');
+  const btnApply = document.getElementById('btnApply');
+  const btnReset = document.getElementById('btnReset');
+  const btnCenter = document.getElementById('btnCenter');
+  const btnAddAnt = document.getElementById('btnAddAnt');
+  const btnClear = document.getElementById('btnClear');
+  const btnFillBlack = document.getElementById('btnFillBlack');
+  const speedRange = document.getElementById('speedRange');
+  const cellSizeRange = document.getElementById('cellSizeRange');
+  const sizeRange = document.getElementById('sizeRange');
+  const diamondSizeInput = document.getElementById('diamondSize');
+  const btnMakeDiamond = document.getElementById('btnMakeDiamond');
+
+  const stepCounterEl = document.getElementById('stepCounter');
+  const colorCounterEl = document.getElementById('colorCounter');
+
+  // state
+  let cols = parseInt(sizeRange.value), rows = parseInt(sizeRange.value);
+  let cellSize = parseInt(cellSizeRange.value);
+  let grid = new Uint8Array(cols * rows);
+  let blackCount = 0;
+
+  // ants and history for Undo B (history of ticks)
+  let ants = [{ x: Math.floor(cols/2), y: Math.floor(rows/2), dir: 0 }];
+  let history = []; // each entry: array of records per ant {oldX,oldY,oldDir,cellIndex,cellBefore}
+  let stepCount = 0;
+
+  let playing = false;
+  let lastTime = 0;
+  // stepInterval ms between steps, computed from slider (1000/val), so val=100 => 10ms -> 100 steps/sec
+  let stepInterval = 1000 / parseInt(speedRange.value);
+
+  let addAntMode = false;
+
+  // helpers
+  function idx(x,y){ return y*cols + x; }
+  function inBounds(x,y){ return x>=0 && x<cols && y>=0 && y<rows; }
+
+  // minimal comments (5 max)
+  // 1) update color counter (uses blackCount delta maintained elsewhere)
+  function updateColorCounter(){
+    colorCounterEl.textContent = `黒: ${blackCount} | 白: ${cols*rows - blackCount}`;
+  }
+
+  // 2) expand board so all ants fit; shift coordinates if needed
+  function expandIfNeeded(){
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for(const a of ants){ minX = Math.min(minX,a.x); minY = Math.min(minY,a.y); maxX = Math.max(maxX,a.x); maxY = Math.max(maxY,a.y); }
+    let expanded = false;
+
+    if(minX < 0){
+      const shift = Math.ceil(Math.abs(minX)/10)*10 || 10;
+      const g = new Uint8Array((cols+shift)*rows);
+      for(let y=0;y<rows;y++) for(let x=0;x<cols;x++) g[y*(cols+shift)+(x+shift)] = grid[y*cols + x];
+      cols += shift; for(const a of ants) a.x += shift; grid = g; expanded = true;
+    }
+    if(maxX >= cols){
+      const add = Math.ceil((maxX - cols + 1)/10)*10 || 10;
+      const g = new Uint8Array((cols+add)*rows);
+      for(let y=0;y<rows;y++) for(let x=0;x<cols;x++) g[y*(cols+add)+x] = grid[y*cols + x];
+      cols += add; grid = g; expanded = true;
+    }
+    if(minY < 0){
+      const shift = Math.ceil(Math.abs(minY)/10)*10 || 10;
+      const g = new Uint8Array(cols*(rows+shift));
+      for(let y=0;y<rows;y++) for(let x=0;x<cols;x++) g[(y+shift)*cols + x] = grid[y*cols + x];
+      rows += shift; for(const a of ants) a.y += shift; grid = g; expanded = true;
+    }
+    if(maxY >= rows){
+      const add = Math.ceil((maxY - rows + 1)/10)*10 || 10;
+      const g = new Uint8Array(cols*(rows+add));
+      for(let y=0;y<rows;y++) for(let x=0;x<cols;x++) g[y*cols + x] = grid[y*cols + x];
+      rows += add; grid = g; expanded = true;
+    }
+    return expanded;
+  }
+
+  // 3) draw full board and ants
+  function draw(){
+    canvas.width = cols * cellSize;
+    canvas.height = rows * cellSize;
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    ctx.strokeStyle = '#ddd';
+    for(let x=0;x<=cols;x++){ ctx.beginPath(); ctx.moveTo(x*cellSize,0); ctx.lineTo(x*cellSize,rows*cellSize); ctx.stroke(); }
+    for(let y=0;y<=rows;y++){ ctx.beginPath(); ctx.moveTo(0,y*cellSize); ctx.lineTo(cols*cellSize,y*cellSize); ctx.stroke(); }
+
+    for(let y=0;y<rows;y++){
+      for(let x=0;x<cols;x++){
+        if(grid[idx(x,y)]===1){ ctx.fillStyle='black'; ctx.fillRect(x*cellSize,y*cellSize,cellSize,cellSize); }
+      }
+    }
+
+    for(const a of ants){
+      ctx.fillStyle = 'red'; ctx.beginPath();
+      const cx = (a.x + 0.5) * cellSize, cy = (a.y + 0.5) * cellSize, s = Math.max(2, cellSize/2);
+      if(a.dir === 0){ ctx.moveTo(cx, cy - s); ctx.lineTo(cx - s, cy + s); ctx.lineTo(cx + s, cy + s); }
+      else if(a.dir === 1){ ctx.moveTo(cx + s, cy); ctx.lineTo(cx - s, cy - s); ctx.lineTo(cx - s, cy + s); }
+      else if(a.dir === 2){ ctx.moveTo(cx, cy + s); ctx.lineTo(cx - s, cy - s); ctx.lineTo(cx + s, cy - s); }
+      else { ctx.moveTo(cx - s, cy); ctx.lineTo(cx + s, cy - s); ctx.lineTo(cx + s, cy + s); }
+      ctx.closePath(); ctx.fill();
+    }
+
+    updateColorCounter();
+  }
+
+  // 4) perform one tick: flip cell per ant, move ants, push history entry
+  function stepTick(){
+    expandIfNeeded();
+    const entry = [];
+    // apply flip and record
+    for(const a of ants){
+      if(!inBounds(a.x,a.y)){ entry.push(null); continue; }
+      const i = idx(a.x,a.y);
+      const before = grid[i];
+      entry.push({ oldX:a.x, oldY:a.y, oldDir:a.dir, cellIndex:i, cellBefore:before });
+      if(before === 0){
+        a.dir = (a.dir + 1) % 4;
+        grid[i] = 1; blackCount++;
+      } else {
+        a.dir = (a.dir + 3) % 4;
+        grid[i] = 0; blackCount--;
+      }
+    }
+    // move after flips
+    for(const a of ants){
+      if(a.dir === 0) a.y -= 1;
+      else if(a.dir === 1) a.x += 1;
+      else if(a.dir === 2) a.y += 1;
+      else a.x -= 1;
+    }
+    history.push(entry);
+    stepCount++; stepCounterEl.textContent = '歩数: ' + stepCount;
+  }
+
+  // 5) undo last tick (reverse all ants using history entry)
+  function undoTick(){
+    if(history.length === 0) return;
+    const entry = history.pop();
+    for(let i=0;i<ants.length;i++){
+      const rec = entry[i];
+      if(!rec) continue;
+      ants[i].x = rec.oldX; ants[i].y = rec.oldY; ants[i].dir = rec.oldDir;
+      const ci = rec.cellIndex;
+      const before = rec.cellBefore;
+      const now = grid[ci];
+      if(now !== before){
+        if(now === 1) blackCount--; else blackCount++;
+        grid[ci] = before;
+      }
+    }
+    if(stepCount>0) stepCount--;
+    stepCounterEl.textContent = '歩数: ' + stepCount;
+    draw();
+  }
+
+  // 6) add diamond around all ants
+  function makeDiamondAll(){
+    const s = parseInt(diamondSizeInput.value) || 0;
+    if(s <= 0) return;
+    for(const a of ants){
+      const cx = a.x, cy = a.y;
+      for(let dx=-s; dx<=s; dx++){
+        for(let dy=-s; dy<=s; dy++){
+          if(Math.abs(dx)+Math.abs(dy) === s){
+            const x = cx+dx, y = cy+dy;
+            if(inBounds(x,y) && grid[idx(x,y)]===0){ grid[idx(x,y)] = 1; blackCount++; }
+          }
+        }
+      }
+    }
+    draw();
+  }
+
+  // 7) reset board
+  function resetBoard(){
+    cols = parseInt(sizeRange.value); rows = parseInt(sizeRange.value);
+    grid = new Uint8Array(cols * rows);
+    blackCount = 0;
+    ants = [{ x: Math.floor(cols/2), y: Math.floor(rows/2), dir: 0 }];
+    history = [];
+    stepCount = 0;
+    stepCounterEl.textContent = '歩数: 0';
+    draw();
+  }
+
+  // 8) add ant at position
+  function addAntAt(x,y){
+    if(!inBounds(x,y)) return;
+    ants.push({ x, y, dir: 0 });
+    draw();
+  }
+
+  // events (consistent naming)
+  btnPlay.addEventListener('click', ()=>{
+    playing = !playing;
+    btnPlay.textContent = playing ? '一時停止' : '再生';
+    if(playing) lastTime = performance.now();
+  });
+
+  btnStep.addEventListener('click', ()=>{ stepTick(); draw(); });
+  btnUndo.addEventListener('click', ()=>{ undoTick(); });
+  btnApply.addEventListener('click', ()=>{ draw(); });
+  btnReset.addEventListener('click', resetBoard);
+
+  btnCenter.addEventListener('click', ()=>{
+    if(ants.length>0){ ants[0].x = Math.floor(cols/2); ants[0].y = Math.floor(rows/2); ants[0].dir = 0; draw(); }
+  });
+
+  btnAddAnt.addEventListener('click', ()=>{
+    addAntMode = !addAntMode;
+    btnAddAnt.textContent = addAntMode ? '配置モード: ON' : '蟻を追加';
+  });
+
+  btnClear.addEventListener('click', ()=>{ grid = new Uint8Array(cols*rows); blackCount=0; draw(); });
+  btnFillBlack.addEventListener('click', ()=>{ grid = new Uint8Array(cols*rows).fill(1); blackCount = cols*rows; draw(); });
+  btnMakeDiamond.addEventListener('click', makeDiamondAll);
+
+  canvas.addEventListener('click', (e)=>{
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.floor((e.clientX - rect.left) / cellSize);
+    const y = Math.floor((e.clientY - rect.top) / cellSize);
+    if(addAntMode){
+      addAntMode = false;
+      btnAddAnt.textContent = '蟻を追加';
+      addAntAt(x,y);
+      return;
+    }
+    if(!inBounds(x,y)) return;
+    const i = idx(x,y);
+    if(grid[i]===1){ grid[i]=0; blackCount--; } else { grid[i]=1; blackCount++; }
+    draw();
+  });
+
+  window.addEventListener('keydown', (e)=>{
+    if(e.key === 'Enter'){
+      playing = !playing;
+      btnPlay.textContent = playing ? '一時停止' : '再生';
+      if(playing) lastTime = performance.now();
+    }
+    if(e.code === 'Space'){
+      resetBoard();
+    }
+  });
+
+  // speed slider: convert to interval ms (val=100 -> 10ms -> 100 steps/sec)
+  speedRange.addEventListener('input', ()=>{
+    const v = Math.max(1, parseInt(speedRange.value));
+    stepInterval = 1000 / v;
+  });
+
+  // change board size but preserve center contents when possible
+  sizeRange.addEventListener('input', ()=>{
+    const newSize = parseInt(sizeRange.value);
+    const newCols = newSize, newRows = newSize;
+    const newGrid = new Uint8Array(newCols * newRows);
+    let newBlack = 0;
+    const offsetX = Math.floor((newCols - cols)/2);
+    const offsetY = Math.floor((newRows - rows)/2);
+    for(let y=0;y<rows;y++){
+      for(let x=0;x<cols;x++){
+        const nx = x + offsetX, ny = y + offsetY;
+        if(nx>=0 && nx<newCols && ny>=0 && ny<newRows){
+          const val = grid[idx(x,y)];
+          newGrid[ny*newCols + nx] = val;
+          if(val===1) newBlack++;
+        }
+      }
+    }
+    for(const a of ants){ a.x += offsetX; a.y += offsetY; }
+    cols = newCols; rows = newRows; grid = newGrid; blackCount = newBlack;
+    draw();
+  });
+
+  cellSizeRange.addEventListener('input', ()=>{
+    cellSize = parseInt(cellSizeRange.value);
+    draw();
+  });
+
+  // main loop: perform as many steps as elapsed time requires (keeps steps/sec stable)
+  function loop(now){
+    if(!lastTime) lastTime = now;
+    const dt = now - lastTime;
+    if(playing){
+      // compute how many ticks should run to catch up
+      const ticks = Math.floor(dt / stepInterval);
+      if(ticks > 0){
+        // cap to avoid blocking too long
+        const maxRun = Math.min(ticks, 500);
+        for(let i=0;i<maxRun;i++) stepTick();
+        lastTime = now;
+        draw();
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+
+  // init
+  updateColorCounter();
+  draw();
+  requestAnimationFrame(loop);
+
+})(); // IIFE
+</script>
+</body>
+</html>
+
